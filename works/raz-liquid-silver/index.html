@@ -1,0 +1,435 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Raz</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  .stage{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#000}
+  canvas{display:block;width:min(100vw,177.7778vh);height:min(56.25vw,100vh);background:#000;cursor:pointer}
+  #fps{position:fixed;left:12px;top:10px;font:12px ui-monospace,monospace;color:#6f6;display:none}
+</style>
+</head>
+<body>
+<div class="stage"><canvas id="c" role="img" aria-label="Raz"></canvas></div>
+<div id="fps"></div>
+<script>
+(() => {
+  'use strict';
+  const qs = new URLSearchParams(location.search);
+  const FREEZE = qs.has('t') ? parseFloat(qs.get('t')) : null;   // debug: ?t=2.4 freezes time
+  const SHOW_FPS = qs.has('fps');                                 // debug: ?fps shows frame rate
+
+  const cv = document.getElementById('c');
+  const gl = cv.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false,
+                                       premultipliedAlpha: false, powerPreference: 'high-performance',
+                                       preserveDrawingBuffer: FREEZE !== null });
+  if (!gl) return;
+
+  // ---------------- Glyph skeletons (design space, upright; italic shear applied later) ----------------
+  // Draw order = array order. R: peak radius, c: peak position, m: fullness.
+  const BASE = 580, SHEAR = Math.tan(14 * Math.PI / 180);
+  const STROKES = [
+    { segs: [[[446,262],[440,380],[430,500],[416,592]]], R: 29, c: .46, m: 2.4 },            // R stem
+    { segs: [[[388,296],[470,236],[602,232],[614,300]],
+             [[614,300],[624,372],[532,424],[452,418]]], R: 21, c: .42, m: 2.6 },            // R bowl with lead-in flourish
+    { segs: [[[468,412],[520,448],[556,562],[648,592]]], R: 24, c: .42, m: 2.5 },            // R leg, sweeping tail
+    { segs: [[[776,414],[734,384],[674,408],[664,500]],
+             [[664,500],[654,584],[724,604],[774,516]]], R: 22, c: .5, m: 2.7 },             // a bowl
+    { segs: [[[790,400],[784,500],[788,570],[824,592]]], R: 19, c: .5, m: 2.4 },             // a stem with tail
+    { segs: [[[852,412],[900,396],[950,406],[994,398]]], R: 17, c: .45, m: 2.4 },            // z top bar
+    { segs: [[[994,398],[950,456],[900,532],[858,594]]], R: 25, c: .5, m: 2.6 },             // z diagonal
+    { segs: [[[850,592],[904,576],[958,600],[1014,584]]], R: 19, c: .45, m: 2.4 },           // z base, tapering out
+  ];
+  const DROPS = [[1036,608,12.5],[1064,630,8]];                                               // two beads
+
+  const shear = (x, y) => [x + (BASE - y) * SHEAR, y];
+  const bez = (p, t) => {
+    const u = 1 - t, a = u*u*u, b = 3*u*u*t, c = 3*u*t*t, d = t*t*t;
+    return [a*p[0][0]+b*p[1][0]+c*p[2][0]+d*p[3][0], a*p[0][1]+b*p[1][1]+c*p[2][1]+d*p[3][1]];
+  };
+  const prof = (t, c, m) => {
+    const u = t < c ? (t / c) * .5 : .5 + ((t - c) / (1 - c)) * .5;
+    return Math.max(0, 1 - Math.pow(Math.abs(2 * u - 1), m));
+  };
+  const paths = STROKES.map(s => {
+    const pts = [];
+    s.segs.forEach((seg, i) => { for (let k = i ? 1 : 0; k <= 96; k++) pts.push(shear(...bez(seg, k / 96))); });
+    const len = [0];
+    for (let i = 1; i < pts.length; i++) len.push(len[i-1] + Math.hypot(pts[i][0]-pts[i-1][0], pts[i][1]-pts[i-1][1]));
+    return { ...s, pts, len, L: len[len.length - 1] };
+  });
+  const drops = DROPS.map(([x, y, r]) => [...shear(x, y), r]);
+  let bx0 = 1e9, by0 = 1e9, bx1 = -1e9, by1 = -1e9;
+  const grow = (x, y, r) => { bx0 = Math.min(bx0, x-r); by0 = Math.min(by0, y-r); bx1 = Math.max(bx1, x+r); by1 = Math.max(by1, y+r); };
+  paths.forEach(p => p.pts.forEach(q => grow(q[0], q[1], p.R)));
+  drops.forEach(d => grow(...d));
+
+  // ---------------- Timeline: one stroke after another ----------------
+  const NID = paths.length + drops.length;
+  const START = new Float32Array(16), DUR = new Float32Array(16).fill(1);
+  { let t = .35;
+    paths.forEach((p, i) => { const d = .26 + p.L / 1000; START[i] = t; DUR[i] = d; t += d * .78; });
+    t += .12;
+    drops.forEach((_, j) => { const i = paths.length + j; START[i] = t; DUR[i] = .2; t += .14; }); }
+
+  // ---------------- Geometry baking (CPU, once per resize) ----------------
+  // Two depth layers so crossings never show holes while strokes are still being drawn.
+  let geo = null;
+  function bake(W, H) {
+    const bw = bx1 - bx0, bh = by1 - by0;
+    const k = Math.min(W * .66 / bw, H * .56 / bh);
+    const ox = W / 2 - k * (bx0 + bx1) / 2, oy = H / 2 - k * (by0 + by1) / 2;
+    const rx0 = Math.max(0, Math.floor(ox + k * bx0) - 4), ry0 = Math.max(0, Math.floor(oy + k * by0) - 4);
+    const rx1 = Math.min(W, Math.ceil(ox + k * bx1) + 4), ry1 = Math.min(H, Math.ceil(oy + k * by1) + 4);
+    const rw = rx1 - rx0, rh = ry1 - ry0, N = rw * rh;
+    const A = new Float32Array(N * 4), B = new Float32Array(N * 4), C = new Float32Array(N * 4);
+    const H1 = new Float32Array(N).fill(-9), H2 = new Float32Array(N).fill(-9);
+    const E1 = new Float32Array(N).fill(-9), E2 = new Float32Array(N).fill(-9);
+    const R1 = new Float32Array(N);
+    for (let i = 0; i < N; i++) { A[i*4+3] = -1; B[i*4+3] = -1; }
+    const tx = x => ox + k * x - rx0, ty = y => oy + k * y - ry0;
+
+    function put(i, h, e, r, nx, ny, arc, id) {
+      const a = i * 4;
+      if (A[a+3] === id) { if (h > H1[i]) { H1[i] = h; E1[i] = e; R1[i] = r; A[a] = nx; A[a+1] = ny; A[a+2] = arc; } return; }
+      if (h > H1[i]) {
+        if (A[a+3] >= 0) { H2[i] = H1[i]; E2[i] = E1[i]; B[a] = A[a]; B[a+1] = A[a+1]; B[a+2] = A[a+2]; B[a+3] = A[a+3]; }
+        H1[i] = h; E1[i] = e; R1[i] = r; A[a] = nx; A[a+1] = ny; A[a+2] = arc; A[a+3] = id; return;
+      }
+      if (B[a+3] === id) { if (h > H2[i]) { H2[i] = h; E2[i] = e; B[a] = nx; B[a+1] = ny; B[a+2] = arc; } return; }
+      if (h > H2[i]) { H2[i] = h; E2[i] = e; B[a] = nx; B[a+1] = ny; B[a+2] = arc; B[a+3] = id; }
+    }
+    // swept cone segment (cap=false) or sphere (cap=true); writes 1px outside for analytic AA
+    function stamp(ax, ay, ar, ta, bx, by, br, tb, id, cap) {
+      const ex = cap ? 0 : .6, rm = Math.max(ar, br) * (cap ? 1 : 1.7) + 1.5;
+      const ux = bx - ax, uy = by - ay;
+      const x0 = Math.max(0, Math.floor(Math.min(ax - ux*ex, bx + ux*ex) - rm)), x1 = Math.min(rw - 1, Math.ceil(Math.max(ax - ux*ex, bx + ux*ex) + rm));
+      const y0 = Math.max(0, Math.floor(Math.min(ay - uy*ex, by + uy*ex) - rm)), y1 = Math.min(rh - 1, Math.ceil(Math.max(ay - uy*ex, by + uy*ex) + rm));
+      const L2 = ux * ux + uy * uy || 1e-6;
+      for (let y = y0; y <= y1; y++) {
+        const py = y + .5;
+        let i = y * rw + x0;
+        for (let x = x0; x <= x1; x++, i++) {
+          const px = x + .5;
+          let t = cap ? 0 : ((px - ax) * ux + (py - ay) * uy) / L2;
+          if (t < -ex || t > 1 + ex) continue;
+          const r = ar + (br - ar) * t;
+          if (r <= 0) continue;
+          const dx = px - (ax + ux * t), dy = py - (ay + uy * t), d = Math.sqrt(dx * dx + dy * dy), e = r - d;
+          if (e <= -1) continue;
+          const inside = e > 0, h = inside ? Math.sqrt(r * r - d * d) : e;
+          const nx = inside ? dx / r : dx / (d || 1), ny = inside ? dy / r : dy / (d || 1);
+          const tc = t < 0 ? 0 : t > 1 ? 1 : t;
+          const arc = cap ? Math.min(1, d / r) : ta + (tb - ta) * tc;
+          put(i, h, e, r, nx, ny, arc, id);
+        }
+      }
+    }
+    paths.forEach((p, id) => {
+      let s = 0, j = 1, prev = null;
+      for (;;) {
+        const last = s >= p.L; if (last) s = p.L;
+        while (j < p.len.length - 1 && p.len[j] < s) j++;
+        const sg = p.len[j] - p.len[j-1] || 1, f = (s - p.len[j-1]) / sg;
+        const x = tx(p.pts[j-1][0] + (p.pts[j][0] - p.pts[j-1][0]) * f);
+        const y = ty(p.pts[j-1][1] + (p.pts[j][1] - p.pts[j-1][1]) * f);
+        const r = p.R * prof(s / p.L, p.c, p.m) * k, a = s / p.L;
+        if (prev && (r > .2 || prev[2] > .2)) stamp(prev[0], prev[1], prev[2], prev[3], x, y, r, a, id, false);
+        prev = [x, y, r, a];
+        if (last) break;
+        s += Math.max(.5, Math.min(2.5, r * .1)) / k;
+      }
+    });
+    drops.forEach(([x, y, r], j) => stamp(tx(x), ty(y), r * k, 0, tx(x), ty(y), r * k, 1, paths.length + j, true));
+
+    for (let i = 0; i < N; i++) {
+      const c = i * 4;
+      C[c]   = Math.min(1, Math.max(0, E1[i] + .5));
+      C[c+1] = Math.min(1, Math.max(0, E2[i] + .5));
+      C[c+2] = B[c+3] >= 0 ? Math.max(0, H1[i] - Math.max(H2[i], 0)) / Math.max(R1[i], 1) : 9;
+    }
+    return { rx0, ry0, rw, rh, A, B, C };
+  }
+
+  // ---------------- Glass fracture mesh (radial + concentric cracks from one impact point) ----------------
+  function mulberry(a) { return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+  function buildShards(rw, rh, C) {
+    const rnd = mulberry(20261230);
+    const I = [rw * .52, rh * .58];
+    const maxR = Math.hypot(Math.max(I[0], rw - I[0]), Math.max(I[1], rh - I[1])) * 1.04;
+    const NA = 22, NR = 9;
+    const ang = []; for (let i = 0; i < NA; i++) ang.push((i + (rnd() - .5) * .7) / NA * Math.PI * 2);
+    const V = [];
+    for (let j = 0; j < NR; j++) {
+      const row = [];
+      for (let i = 0; i < NA; i++) {
+        const base = maxR * Math.pow((j + 1) / NR, 1.55), prev = j ? maxR * Math.pow(j / NR, 1.55) : 0;
+        const r = j === NR - 1 ? maxR * 1.12 : base + (rnd() - .5) * .55 * (base - prev);
+        row.push([I[0] + Math.cos(ang[i]) * r, I[1] + Math.sin(ang[i]) * r]);
+      }
+      V.push(row);
+    }
+    // metal coverage test (only shards that contain silver are ever drawn)
+    const hasMetal = (p0, p1, p2) => {
+      const x0 = Math.max(0, Math.floor(Math.min(p0[0], p1[0], p2[0]))), x1 = Math.min(rw - 1, Math.ceil(Math.max(p0[0], p1[0], p2[0])));
+      const y0 = Math.max(0, Math.floor(Math.min(p0[1], p1[1], p2[1]))), y1 = Math.min(rh - 1, Math.ceil(Math.max(p0[1], p1[1], p2[1])));
+      const s = (a, b, c) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+      const ar = s(p0, p1, p2); if (Math.abs(ar) < 1e-6) return false;
+      for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+        const p = [x + .5, y + .5];
+        const w0 = s(p1, p2, p) / ar, w1 = s(p2, p0, p) / ar, w2 = 1 - w0 - w1;
+        if (w0 >= -.02 && w1 >= -.02 && w2 >= -.02 && C[(y * rw + x) * 4] > 0) return true;
+      }
+      return false;
+    };
+    const shards = [];   // {tris:[[p0,p1,p2,mask]], metal}
+    for (let i = 0; i < NA; i++) {
+      const i2 = (i + 1) % NA;
+      const t = [I, V[0][i], V[0][i2], [1, 1, 1]];
+      shards.push({ tris: [t] });
+    }
+    for (let j = 0; j < NR - 1; j++) for (let i = 0; i < NA; i++) {
+      const i2 = (i + 1) % NA, a = V[j][i], b = V[j][i2], c = V[j+1][i2], d = V[j+1][i];
+      const diagAC = rnd() < .5, joined = rnd() < .42;
+      const t1 = diagAC ? [a, b, c, [1, joined ? 0 : 1, 1]] : [a, b, d, [joined ? 0 : 1, 1, 1]];
+      const t2 = diagAC ? [a, c, d, [1, 1, joined ? 0 : 1]] : [b, c, d, [1, joined ? 0 : 1, 1]];
+      if (joined) shards.push({ tris: [t1, t2] }); else { shards.push({ tris: [t1] }); shards.push({ tris: [t2] }); }
+    }
+    const live = shards.filter(s => (s.metal = s.tris.some(t => hasMetal(t[0], t[1], t[2]))));
+    live.forEach(s => {
+      let cx = 0, cy = 0, n = 0;
+      s.tris.forEach(t => { for (let k = 0; k < 3; k++) { cx += t[k][0]; cy += t[k][1]; n++; } });
+      s.c = [cx / n, cy / n];
+      const dx = s.c[0] - I[0], dy = s.c[1] - I[1], dd = Math.hypot(dx, dy) || 1;
+      const near = 1.25 - .55 * Math.min(1, dd / maxR);
+      const sp = rw * (.07 + .17 * rnd()) * near, side = (rnd() - .5) * rw * .06;
+      s.vel = [dx / dd * sp - dy / dd * side, dy / dd * sp + dx / dd * side + rh * .04 * rnd(), rw * (.05 + .22 * rnd())];
+      s.axis = [rnd() - .5, rnd() - .5, (rnd() - .5) * .7];
+      s.spin = (rnd() < .5 ? -1 : 1) * (1.4 + 2.8 * rnd());
+      s.key = (1 - s.c[1] / rh) * .72 + (s.c[0] / rw) * .28 + rnd() * .14;   // bottom-up, left-right: stacking order
+    });
+    live.slice().sort((a, b) => a.key - b.key).forEach((s, r, arr) => { s.delay = arr.length > 1 ? r / (arr.length - 1) * .95 : 0; });
+    const data = [];
+    const bary = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+    live.forEach(s => s.tris.forEach(t => {
+      for (let k = 0; k < 3; k++) data.push(t[k][0], t[k][1], s.c[0], s.c[1], ...s.vel, ...s.axis, s.spin, s.delay, ...bary[k], ...t[3]);
+    }));
+    return { data: new Float32Array(data), count: data.length / 18, impact: I, maxR };
+  }
+
+  // ---------------- GPU ----------------
+  const VS = `#version 300 es
+  in vec2 aPos; in vec2 aCen; in vec3 aVel; in vec4 aAxis; in float aDelay; in vec3 aBary; in vec3 aMask;
+  uniform vec2 uCanvas, uRegion0, uRegionSize;
+  uniform float uE, uAsm;
+  out vec2 vSrc; out vec3 vBary; flat out vec3 vMask; flat out vec3 vR0, vR1, vR2;
+  float easeOutBack(float x){ const float c1 = 1.55, c3 = c1 + 1.; return 1. + c3 * pow(x - 1., 3.) + c1 * pow(x - 1., 2.); }
+  mat3 rot(vec3 a, float g){
+    a = normalize(a); float s = sin(g), c = cos(g), o = 1. - c;
+    return mat3(o*a.x*a.x + c,     o*a.x*a.y + a.z*s, o*a.z*a.x - a.y*s,
+                o*a.x*a.y - a.z*s, o*a.y*a.y + c,     o*a.y*a.z + a.x*s,
+                o*a.z*a.x + a.y*s, o*a.y*a.z - a.x*s, o*a.z*a.z + c);
+  }
+  void main(){
+    float k = uAsm <= 0. ? 0. : easeOutBack(clamp((uAsm - aDelay) / .7, 0., 1.));
+    float s = uE * (1. - k);
+    mat3 R = rot(aAxis.xyz, aAxis.w * s);
+    vec3 p = vec3(aCen, 0.) + aVel * s + R * vec3(aPos - aCen, 0.);
+    p.y += uRegionSize.y * .12 * s * s;                      // gravity arc while airborne
+    vec2 cp = uRegionSize * .5;
+    float D = uRegionSize.x * 1.3, w = max(D - p.z, D * .25) / D;
+    vec2 px = uRegion0 + cp + (p.xy - cp);                  // perspective via w (keeps varyings correct)
+    vec2 ndc = vec2((uRegion0.x + cp.x) / uCanvas.x * 2. - 1., 1. - (uRegion0.y + cp.y) / uCanvas.y * 2.);
+    vec2 d = vec2((p.x - cp.x) / uCanvas.x * 2., -(p.y - cp.y) / uCanvas.y * 2.);
+    gl_Position = vec4((ndc + d / w) * w, 0., w);
+    vSrc = aPos; vBary = aBary; vMask = aMask; vR0 = R[0]; vR1 = R[1]; vR2 = R[2];
+  }`;
+  const FS = `#version 300 es
+  precision highp float;
+  uniform highp sampler2D uA, uB, uC;
+  uniform float uRW, uRHt;
+  uniform float uTime, uStart[16], uDur[16];
+  uniform float uRot, uUp, uIce, uSweep;
+  uniform float uCrackR, uCrackA, uFlash; uniform vec2 uImpact;
+  in vec2 vSrc; in vec3 vBary; flat in vec3 vMask; flat in vec3 vR0, vR1, vR2;
+  out vec4 o;
+  float band(float v, float c, float w, float s){ return smoothstep(c-w-s, c-w, v) * (1. - smoothstep(c+w, c+w+s, v)); }
+  vec3 env(vec3 R, float sx){
+    float cr = cos(uRot), sr = sin(uRot);
+    float rx = R.x * cr - R.z * sr, rz = R.x * sr + R.z * cr;
+    float up = -R.y + uUp;
+    float w = .012 + .05 * smoothstep(0., 1., up) + .03 * smoothstep(-.2, -1., up);
+    w += 2.4 * band(up, .66, .10, .07) * smoothstep(-.95, -.55, rz);
+    w += 3.2 * band(up, .36, .018, .012);
+    w += 1.1 * band(up, .9, .05, .05);
+    float vert = smoothstep(-.55, -.2, up) * (1. - smoothstep(.75, .95, up));
+    w += 2.0 * band(rx, -.62, .07, .05) * vert;
+    w += 1.3 * band(rx, -.28, .045, .06) * vert;
+    w += 1.2 * band(rx,  .56, .05, .04) * vert;
+    w += .55 * band(rx,  .2, .025, .05) * vert;
+    w += .16 * band(up, -.78, .14, .12);
+    float sp = uSweep - sx * 1.5;
+    w += 2.6 * band(R.x * .8 - R.y * .6, sp, .05, .07);
+    float ice = 2.2 * band(up, uIce, .012, .014), iceS = .08 * band(up, uIce, .035, .04);
+    return vec3(w * .955 + ice * .42 + iceS * .3, w * .975 + ice * .8 + iceS * .6, w + ice + iceS);
+  }
+  vec3 shadeN(vec3 n, float sx){
+    n.z = abs(n.z);
+    vec3 c = env(vec3(2. * n.z * n.xy, 2. * n.z * n.z - 1.), sx);
+    return c * (.82 + .18 * smoothstep(0., .35, n.z));
+  }
+  // Liquid growth: a needle-fine thread leads, the body swells behind it into a full silver tube.
+  const float SW = .32;
+  vec2 grow(float id, float t){
+    int i = int(id + .5);
+    float p = clamp((uTime - uStart[i]) / uDur[i], 0., 1.);
+    p = p < .5 ? 4. * p * p * p : 1. - pow(-2. * p + 2., 3.) * .5;
+    float b = p * (1. + SW) - t;
+    if (b <= 0.) return vec2(0.);
+    float x = clamp(b / SW, 0., 1.);
+    return vec2(b, 1. - (1. - x) * (1. - x) * (1. - x));
+  }
+  vec4 layer(vec4 T, float cov, float sx, mat3 R, out float full){
+    vec2 g = grow(T.w, T.z); full = g.y;
+    if (g.y <= 0.) return vec4(0.);
+    float rho = length(T.xy), a = cov;
+    if (g.y < .999) {
+      float fw = max(fwidth(rho), 1e-3);
+      a = clamp((g.y - rho) / fw + .5, 0., 1.) * step(rho, 1.) * cov;
+    }
+    if (a <= 0.) return vec4(0.);
+    vec2 n2 = T.xy / max(g.y, 1e-3); float l = length(n2); if (l > 1.) n2 /= l;
+    vec3 c = shadeN(R * vec3(n2, sqrt(max(0., 1. - dot(n2, n2)))), sx);
+    c += vec3(.85, .92, 1.) * exp(-g.x / .02) * 1.3;          // white-hot pen tip
+    return vec4(c * a, a);
+  }
+  void main(){
+    if (vSrc.x < 0. || vSrc.y < 0. || vSrc.x >= uRW || vSrc.y >= uRHt) discard;
+    ivec2 ip = ivec2(vSrc);
+    vec4 A = texelFetch(uA, ip, 0);
+    if (A.w < -.5) discard;
+    vec4 B = texelFetch(uB, ip, 0), C = texelFetch(uC, ip, 0);
+    mat3 R = mat3(vR0, vR1, vR2);
+    float sx = vSrc.x / uRW, f1, f2 = 0.;
+    vec4 l1 = layer(A, C.x, sx, R, f1);
+    vec4 l2 = B.w > -.5 ? layer(B, C.y, sx, R, f2) : vec4(0.);
+    float ao = 1. - .82 * exp(-C.z / .22) * step(.999, f1) * step(.999, f2);
+    vec3 col = l1.rgb * ao + l2.rgb * (1. - l1.a);
+    float a = l1.a + l2.a * (1. - l1.a);
+    if (a < .003) discard;
+    // fracture lines (only on silver), spreading from the impact point
+    vec3 eb = vBary / max(fwidth(vBary), vec3(1e-5)) + (1. - vMask) * 1e4;
+    float e = min(eb.x, min(eb.y, eb.z));
+    float line = 1. - smoothstep(.2, 1.05, e);
+    float dI = distance(vSrc, uImpact);
+    float reach = 1. - smoothstep(uCrackR - 24., uCrackR, dI);
+    col += vec3(.92, .96, 1.) * line * reach * uCrackA * a * 1.25;
+    col += vec3(.9, .95, 1.) * uFlash * exp(-dI / (uRW * .05)) * a * 2.5;
+    vec3 c = col / a;
+    c = pow(1. - exp(-c * 1.35), vec3(1. / 2.2));
+    o = vec4(c * a, a);
+  }`;
+  function sh(type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+  const prog = gl.createProgram();
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+  gl.useProgram(prog);
+  const U = n => gl.getUniformLocation(prog, n);
+  const u = {}; ['uCanvas','uRegion0','uRegionSize','uE','uAsm','uRW','uRHt','uTime','uRot','uUp','uIce','uSweep','uCrackR','uCrackA','uFlash','uImpact'].forEach(n => u[n] = U(n));
+  gl.uniform1i(U('uA'), 0); gl.uniform1i(U('uB'), 1); gl.uniform1i(U('uC'), 2);
+  gl.uniform1fv(U('uStart'), START); gl.uniform1fv(U('uDur'), DUR);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+
+  const vao = gl.createVertexArray(), vbo = gl.createBuffer();
+  gl.bindVertexArray(vao); gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  [['aPos',2],['aCen',2],['aVel',3],['aAxis',4],['aDelay',1],['aBary',3],['aMask',3]].reduce((off, [n, sz]) => {
+    const loc = gl.getAttribLocation(prog, n);
+    if (loc >= 0) { gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, sz, gl.FLOAT, false, 72, off * 4); }
+    return off + sz;
+  }, 0);
+
+  const tex = [0, 1, 2].map(i => {
+    const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return t;
+  });
+
+  // ---------------- Timeline after writing: hold 1s -> crack -> shatter -> float -> puzzle re-stack ----------------
+  let TW = 0; for (let i = 0; i < NID; i++) TW = Math.max(TW, START[i] + DUR[i]);
+  const TC = TW + 1.0, TS = TC + .2, TF = TS + 1.05, TA = TF + .3, TD = TA + .95 + .7;
+  const easeOut4 = x => 1 - Math.pow(1 - x, 4);
+
+  let mesh = null;
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    let W = Math.round(cv.clientWidth * dpr), H = Math.round(cv.clientHeight * dpr);
+    if (W > 3200) { H = Math.round(H * 3200 / W); W = 3200; }
+    cv.width = W; cv.height = H;
+    const t0 = performance.now();
+    geo = bake(W, H);
+    [geo.A, geo.B, geo.C].forEach((d, i) => {
+      gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, tex[i]);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, geo.rw, geo.rh, 0, gl.RGBA, gl.FLOAT, d);
+    });
+    mesh = buildShards(geo.rw, geo.rh, geo.C);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo); gl.bufferData(gl.ARRAY_BUFFER, mesh.data, gl.STATIC_DRAW);
+    geo.A = geo.B = geo.C = null;
+    geo.bakeMs = Math.round(performance.now() - t0);
+    geo.info = W + 'x' + H + ' · ' + (mesh.count / 3) + ' tris · TW ' + TW.toFixed(2) + ' TD ' + TD.toFixed(2);
+  }
+
+  let t0 = performance.now(), frames = 0, fpsT = t0;
+  const fpsEl = document.getElementById('fps'); if (SHOW_FPS) fpsEl.style.display = 'block';
+  function frame(now) {
+    frame0(now);
+    if (SHOW_FPS) { frames++; if (now - fpsT > 500) { fpsEl.textContent = Math.round(frames * 1000 / (now - fpsT)) + ' fps · ' + geo.info + ' · bake ' + geo.bakeMs + 'ms'; frames = 0; fpsT = now; } }
+    if (FREEZE === null) requestAnimationFrame(frame);
+  }
+  function frame0(now) {
+    const t = FREEZE !== null ? FREEZE : (now - t0) / 1000;
+    const W = cv.width, H = cv.height;
+    gl.viewport(0, 0, W, H); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+    let E = 0;
+    if (t >= TC && t < TS) E = .006 * (t - TC) / (TS - TC);
+    else if (t >= TS && t < TF) E = .006 + .994 * easeOut4((t - TS) / (TF - TS));
+    else if (t >= TF && t < TA) E = 1 + .05 * (t - TF) / (TA - TF);
+    else if (t >= TA && t < TD) E = 1.05;
+    const crackR = t < TC ? 0 : t < TS ? mesh.maxR * 1.1 * Math.sqrt((t - TC) / (TS - TC)) : 1e5;
+    const crackA = t < TC ? 0 : t < TD ? 1 : Math.max(0, 1 - (t - TD) / .35);
+    const flash = t >= TC && t < TC + .6 ? Math.exp(-(t - TC) * 7) : 0;
+    gl.uniform2f(u.uCanvas, W, H); gl.uniform2f(u.uRegion0, geo.rx0, geo.ry0); gl.uniform2f(u.uRegionSize, geo.rw, geo.rh);
+    gl.uniform1f(u.uE, E); gl.uniform1f(u.uAsm, t >= TA && t < TD ? t - TA : -1);
+    gl.uniform1f(u.uRW, geo.rw); gl.uniform1f(u.uRHt, geo.rh);
+    gl.uniform1f(u.uTime, t);
+    gl.uniform1f(u.uRot, .5 * Math.sin(t * .42) + .18 * Math.sin(t * .97 + 1.3));
+    gl.uniform1f(u.uUp, .1 * Math.sin(t * .33 + 1.0));
+    gl.uniform1f(u.uIce, -.2 + .06 * Math.sin(t * .8));
+    gl.uniform1f(u.uSweep, ((t * .42) % 1) * 4.2 - 1.2);
+    gl.uniform1f(u.uCrackR, crackR); gl.uniform1f(u.uCrackA, crackA); gl.uniform1f(u.uFlash, flash);
+    gl.uniform2f(u.uImpact, mesh.impact[0], mesh.impact[1]);
+    gl.bindVertexArray(vao);
+    gl.drawArrays(gl.TRIANGLES, 0, mesh.count);
+  }
+
+  let rt;
+  window.addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(resize, 150); });
+  cv.addEventListener('click', () => { t0 = performance.now(); });   // click to replay everything
+  resize();
+  if (qs.has('bench')) {
+    const px = new Uint8Array(4), n = 240, b0 = performance.now();
+    for (let i = 0; i < n; i++) { frame0(b0 + 0); t0 = performance.now() - (TS + .4 + (i % 60) / 60) * 1000; frame0(performance.now()); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); }
+    const ms = (performance.now() - b0) / n / 2;
+    fpsEl.style.display = 'block';
+    fpsEl.textContent = 'frame ' + ms.toFixed(2) + 'ms (~' + Math.round(1000 / ms) + ' fps cap) · ' + geo.info + ' · bake ' + geo.bakeMs + 'ms';
+    return;
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
